@@ -73,29 +73,40 @@ unique_article: dict[str, tuple] = {}  # article: (stock, price)
 
 
 def get_id_from_ajax(item):
-    ajax_url = "https://www.dkmg.ru/ajax/ajax_search.php"
+    error = None
+    for _ in range(10):
+        try:
+            ajax_url = "https://www.dkmg.ru/ajax/ajax_search.php"
 
-    params = {
-        "term": (
-            item["article"][:-2] if item["article"].endswith(".0") else item["article"]
-        )
-    }
+            params = {
+                "term": (
+                    item["article"][:-2]
+                    if item["article"].endswith(".0")
+                    else item["article"]
+                )
+            }
 
-    response = requests.get(
-        ajax_url,
-        params=params,
-        headers=ajax_headers,
-        timeout=(10, 30),
-    )
+            response = requests.get(
+                ajax_url,
+                params=params,
+                headers=ajax_headers,
+                timeout=(10, 30),
+            )
 
-    response.raise_for_status()
-    ajax_result = response.json()
+            response.raise_for_status()
+            ajax_result = response.json()
 
-    if ajax_result:
-        item_id = ajax_result[0].get("value")
+            if ajax_result:
+                item_id = ajax_result[0].get("value")
 
-        if item_id and item_id != "#":
-            item["id"] = item_id.split("/")[-1].strip()
+                if item_id and item_id != "#":
+                    item["id"] = item_id.split("/")[-1].strip()
+                    return None
+        except requests.exceptions.HTTPError:
+            error = "HTTPError"
+            time.sleep(5)
+            continue
+    return error
 
 
 def get_item_data(item):
@@ -120,7 +131,11 @@ def get_item_data(item):
         if "-" not in item["article"]:
             item["id"] = item["article"][1:]
         if not item["id"]:
-            get_id_from_ajax(item)
+            id = get_id_from_ajax(item)
+            if id == "HTTPError":
+                item["stock"] = "error"
+                count += 1
+                return
 
         if not item["id"]:
             item["stock"] = "0"
@@ -135,7 +150,8 @@ def get_item_data(item):
             item["price"] = None
             count += 1
             return
-        elif not response:
+
+        elif not response or response == "ReadTimeout":
             item["stock"] = "error"
             item["price"] = None
             count += 1

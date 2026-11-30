@@ -295,6 +295,12 @@ def sync_fetch_request(url, headers, cookies=None, use_proxy=False):
                 return "404"
             else:
                 response_status_code = response.status_code
+        except requests.exceptions.ConnectionError:
+            response_status_code = "ConnectionError"
+            continue
+        except requests.exceptions.ReadTimeout:
+            response_status_code = "ReadTimeout"
+            continue
         except Exception as e:
             logger.exception(f"ERROR - {e}")
             continue
