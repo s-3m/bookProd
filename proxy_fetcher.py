@@ -1,3 +1,4 @@
+import os
 import random
 import re
 import threading
@@ -29,23 +30,43 @@ ROTATE_UA = True  # свой User-Agent у каждой сессии (режим
 AGE_MARK = "age_verification_form"  # id формы в HTML
 AGE_URL = "https://www.moscowbooks.ru/submit/userage/"  # куда уходит POST
 AGE_ORIGIN = "https://www.moscowbooks.ru"
+AGE_DOMAIN = "www.moscowbooks.ru"
 AGE_DATE = {"Day": "1", "Month": "1", "Year": "1990"}  # имена полей как в Payload
+# Переиспользовать cookie после прохождения формы в новых сессиях (экономит 2 запроса
+# после каждого сброса сессии). Включайте после проверки: если форма начнёт
+# "не проходиться" - выключите. При сбое кэш сам сбрасывается.
+CACHE_AGE_COOKIES = False
 
-# ---------- параметры (подстраиваются по логам) ----------
-PAUSE = (1.0, 2.0)  # пауза перед каждым запросом одного прокси, с
+# ---------- параметры под 1 ротируемый прокси ----------
+MAX_PER_PROXY = 6  # сколько параллельных запросов может идти через 1 прокси
+PAUSE = (0.2, 0.5)  # минимальная пауза перед запросом для максимума запросов, с
 BATCH_MIN, BATCH_MAX = (
     25,
     30,
-)  # запросов на прокси за один заход (если включён плановый отдых)
-FIRST_BATCH = (8, 30)  # первая пачка короче: прокси не уходят на отдых одновременно
+)  # запросов на сессию до пересоздания (если включён плановый отдых)
+FIRST_BATCH = (8, 30)  # первая пачка короче: сессии не обновляются одновременно
 REST_PLANNED = 0  # плановый отдых после пачки, с (0 = выключен)
-FREEZE = 30 * 60  # заморозка при блокировке
-REST_NET = 5 * 60  # отдых при серии сетевых ошибок
-MAX_REDIRECT_FAILS = 2  # на скольких прокси URL поймал блок, прежде чем его пропустят
+FREEZE = 120  # заморозка при блокировке, с, если НЕТ ссылки смены IP
+REST_NET = 15  # максимальный отдых слота при серии сетевых ошибок, с
+NET_REST_STEP = 2  # отдых = NET_REST_STEP * (ошибок подряд), но не больше REST_NET
+CONNECT_TIMEOUT = 5  # таймаут установки соединения, с
+READ_TIMEOUT = 10  # таймаут ответа, с
+# Раздельные (connect, read) таймауты для curl_cffi. Если на вашей версии curl_cffi
+# падает с TypeError/другой ошибкой на таймаутах - поставьте False (будет 8 с общий).
+CFFI_SPLIT_TIMEOUT = True
+MAX_REDIRECT_FAILS = 2  # сколько блоков поймал URL, прежде чем его пропустят
 MAX_ERR_FAILS = 5  # повторов URL при сетевых/5xx ошибках
-MAX_WAIT = 2 * 60 * 60  # сколько один URL готов ждать свободный прокси, с
+MAX_WAIT = 10 * 60  # сколько один URL готов ждать свободный слот, с
 MAX_HOPS = 5  # максимум редиректов в одной цепочке
-WAIT_LOG = 60  # если все прокси заняты/на отдыхе дольше, пишем в лог (не чаще раза в WAIT_LOG с)
+WAIT_LOG = 60  # если все слоты заняты/на отдыхе дольше, пишем в лог (не чаще раза в WAIT_LOG с)
+
+# ---------- принудительная смена IP при блоке ----------
+# Ссылка смены IP берётся из переменной окружения PROXY_ROTATE_URL (.env).
+# Если переменная пуста - при блоке слот замораживается на FREEZE секунд.
+ROTATE_MIN_INTERVAL = (
+    30  # не дёргать ссылку чаще, чем раз в N секунд (лимит провайдера)
+)
+ROTATE_WAIT = 8  # пауза слота после смены IP, с
 
 REDIRECT_CODES = (301, 302, 303, 307, 308)
 BLOCK_CODES = (403, 429)
@@ -119,39 +140,40 @@ def _mask(proxy: str) -> str:
     return proxy.split("@")[-1]  # без логина и пароля
 
 
-class _Slot:
-    __slots__ = (
-        "proxy",
-        "session",
-        "used",
-        "limit",
-        "avail_at",
-        "busy",
-        "net_errors",
-        "ua",
-        "target",
-    )
+def _timeout():
+    if _USE_CFFI:
+        return (CONNECT_TIMEOUT, READ_TIMEOUT) if CFFI_SPLIT_TIMEOUT else 8
+    return (CONNECT_TIMEOUT, 15)
 
-    def __init__(self, proxy: str):
-        self.proxy = proxy
-        self.session = None
+
+class _WorkerSession:
+    """Изолированная сессия потока, чтобы параллельные запросы на 1 прокси не конфликтовали."""
+
+    __slots__ = ("session", "used", "limit", "ua", "target")
+
+    def __init__(self, proxy: str, cookies: dict | None = None):
         self.used = 0
         self.limit = random.randint(*FIRST_BATCH)
-        self.avail_at = 0.0
-        self.busy = False
-        self.net_errors = 0
         self.ua = None
         self.target = None
-
-    def new_session(self):
-        proxies = {"http": self.proxy, "https": self.proxy}
+        proxies = {"http": proxy, "https": proxy}
         if _USE_CFFI:
             self.target = random.choice(_CFFI_TARGETS)
-            return cffi_requests.Session(impersonate=self.target, proxies=proxies)
-        self.ua = random.choice(_UA_LIST)
-        s = requests.Session()
-        s.proxies.update(proxies)
-        return s
+            self.session = cffi_requests.Session(
+                impersonate=self.target, proxies=proxies
+            )
+        else:
+            self.ua = random.choice(_UA_LIST)
+            s = requests.Session()
+            s.proxies.update(proxies)
+            self.session = s
+
+        if cookies:
+            try:
+                for k, v in cookies.items():
+                    self.session.cookies.set(k, v, domain=AGE_DOMAIN)
+            except Exception as e:
+                logger.debug(f"Не удалось подставить cookie: {type(e).__name__}")
 
     def close(self):
         if self.session is not None:
@@ -162,25 +184,87 @@ class _Slot:
             self.session = None
 
 
+class _Slot:
+    __slots__ = (
+        "proxy",
+        "avail_at",
+        "active",
+        "net_errors",
+        "epoch",
+        "age_cookies",
+        "_local",
+    )
+
+    def __init__(self, proxy: str):
+        self.proxy = proxy
+        self.avail_at = 0.0
+        self.active = 0
+        self.net_errors = 0
+        self.epoch = 0
+        self.age_cookies: dict | None = None
+        self._local = threading.local()
+
+    def get_worker_session(self) -> _WorkerSession:
+        ws: _WorkerSession | None = getattr(self._local, "ws", None)
+        ws_epoch: int = getattr(self._local, "epoch", -1)
+        if ws is None or ws_epoch != self.epoch:
+            if ws is not None:
+                ws.close()
+            cookies = self.age_cookies if CACHE_AGE_COOKIES else None
+            ws = _WorkerSession(self.proxy, cookies)
+            self._local.ws = ws
+            self._local.epoch = self.epoch
+        return ws
+
+    def reset_worker_session(self):
+        ws: _WorkerSession | None = getattr(self._local, "ws", None)
+        if ws is not None:
+            ws.close()
+            self._local.ws = None
+
+
 class ProxyFetcher:
-    def __init__(self, proxies: list[str]):
+    def __init__(self, proxies: list[str], max_per_proxy: int = MAX_PER_PROXY):
         proxies = [p.strip() for p in proxies if p.strip()]
         self._slots = deque(_Slot(p) for p in proxies)
+        self._max_per_proxy = max_per_proxy
         self._cond = threading.Condition()
         self._last_wait_log = 0.0
+        self._rot_lock = threading.Lock()
+        self._last_rotate = 0.0
         mode = (
             f"curl_cffi {_CFFI_TARGETS}"
             if _USE_CFFI
             else f"requests, ROTATE_UA={ROTATE_UA}"
         )
-        logger.info(f"ProxyFetcher: {len(proxies)} прокси, режим: {mode}")
+        logger.info(
+            f"ProxyFetcher: {len(proxies)} прокси (до {max_per_proxy} потоков на прокси), режим: {mode}"
+        )
 
     def _resting(self) -> str:
-        """Сколько прокси сейчас не доступны (отдых или блок): '12/20'."""
+        """Сколько прокси сейчас на отдыхе/в блоке: '1/1'."""
         with self._cond:
             now = time.time()
             n = sum(1 for sl in self._slots if sl.avail_at > now)
             return f"{n}/{len(self._slots)}"
+
+    # ---------- смена IP после блока ----------
+    def _after_block(self) -> float:
+        """Возвращает паузу слота после блока. Если есть ссылка смены IP - меняем IP."""
+        rotate_url = os.getenv("PROXY_ROTATE_URL", "").strip()
+        if not rotate_url:
+            return FREEZE
+        with self._rot_lock:
+            now = time.time()
+            if now - self._last_rotate >= ROTATE_MIN_INTERVAL:
+                try:
+                    r = requests.get(rotate_url, timeout=15)
+                    self._last_rotate = time.time()
+                    logger.warning(f"Смена IP по ссылке -> HTTP {r.status_code}")
+                except Exception as e:
+                    logger.error(f"Не удалось сменить IP: {type(e).__name__}")
+                    return FREEZE
+        return ROTATE_WAIT
 
     # ---------- выдача прокси ----------
     def _acquire(self, deadline: float) -> _Slot | None:
@@ -191,45 +275,48 @@ class ProxyFetcher:
                 for _ in range(len(self._slots)):
                     slot = self._slots[0]
                     self._slots.rotate(-1)
-                    if not slot.busy and slot.avail_at <= now:
-                        slot.busy = True
+                    if slot.active < self._max_per_proxy and slot.avail_at <= now:
+                        slot.active += 1
                         return slot
                 if now >= deadline:
                     return None
                 if now - started >= WAIT_LOG and now - self._last_wait_log >= WAIT_LOG:
                     self._last_wait_log = now
-                    busy = sum(1 for sl in self._slots if sl.busy)
-                    resting = sum(
-                        1 for sl in self._slots if not sl.busy and sl.avail_at > now
-                    )
+                    active_total = sum(sl.active for sl in self._slots)
+                    resting = sum(1 for sl in self._slots if sl.avail_at > now)
                     logger.warning(
-                        f"\nПоток ждёт свободный прокси {now - started:.0f} c | "
-                        f"в работе: {busy}, на отдыхе: {resting} из {len(self._slots)}"
+                        f"Поток ждёт свободный слот {now - started:.0f} c | "
+                        f"активных запросов: {active_total}, прокси на отдыхе: {resting} из {len(self._slots)}"
                     )
-                self._cond.wait(timeout=min(10, deadline - now))
+                self._cond.wait(timeout=min(5, deadline - now))
 
     def _release(self, slot: _Slot, rest: float = 0.0):
         with self._cond:
-            slot.busy = False
+            slot.active = max(0, slot.active - 1)
             if rest:
-                slot.avail_at = time.time() + rest
-            self._cond.notify()
+                # max: несколько потоков падают одновременно, самый длинный отдых не должен
+                # перезатираться более коротким
+                slot.avail_at = max(slot.avail_at, time.time() + rest)
+                slot.epoch += 1  # все потоки пересоздадут сессии после отдыха/блока
+            self._cond.notify_all()
 
     # ---------- заголовки ----------
     @staticmethod
-    def _headers_for(slot: _Slot, headers: dict | None) -> dict:
+    def _headers_for(ws: _WorkerSession, headers: dict | None) -> dict:
         h = dict(headers or {})
         if _USE_CFFI:
             # User-Agent и порядок заголовков задаёт имитация браузера; свой UA = расхождение с TLS
             h = {k: v for k, v in h.items() if k.lower() != "user-agent"}
-        elif ROTATE_UA and slot.ua:
+        elif ROTATE_UA and ws.ua:
             h = {k: v for k, v in h.items() if k.lower() != "user-agent"}
-            h["user-agent"] = slot.ua
+            h["user-agent"] = ws.ua
         return h
 
     # ---------- проверка возраста ----------
-    def _pass_age_gate(self, slot, html, page_url, hdrs, cookies, timeout) -> bool:
-        """Отправляет форму проверки возраста. Cookie сохраняется в сессии прокси."""
+    def _pass_age_gate(
+        self, slot: _Slot, ws: _WorkerSession, html, page_url, hdrs, cookies, timeout
+    ) -> bool:
+        """Отправляет форму проверки возраста. Cookie сохраняется в сессии потока."""
         form = BeautifulSoup(html, "html.parser").find("form", id=AGE_MARK)
         if form is None:
             return False
@@ -258,7 +345,7 @@ class ProxyFetcher:
         h["x-requested-with"] = "XMLHttpRequest"
         h["accept"] = "*/*"
 
-        r = slot.session.post(
+        r = ws.session.post(
             AGE_URL,
             data=data,
             headers=h,
@@ -271,20 +358,28 @@ class ProxyFetcher:
         )
         return r.status_code == 200
 
+    @staticmethod
+    def _remember_age_cookies(slot: _Slot, ws: _WorkerSession):
+        if not CACHE_AGE_COOKIES:
+            return
+        try:
+            slot.age_cookies = dict(ws.session.cookies.items())
+        except Exception:
+            slot.age_cookies = None
+
     # ---------- один запрос через выбранный прокси ----------
     def _request(self, slot: _Slot, url, headers, cookies):
         """Возвращает (outcome, payload, rest). outcome: ok | 404 | block | net | other."""
-        if slot.session is None:
-            slot.session = slot.new_session()
-            slot.used = 0
-        time.sleep(random.uniform(*PAUSE))
-        hdrs = self._headers_for(slot, headers)
-        timeout = 30 if _USE_CFFI else (10, 30)
+        ws = slot.get_worker_session()
+        if PAUSE[1] > 0:
+            time.sleep(random.uniform(*PAUSE))
+        hdrs = self._headers_for(ws, headers)
+        timeout = _timeout()
         cur, hops = url, []
         age_done = False
         try:
             while True:
-                r = slot.session.get(
+                r = ws.session.get(
                     cur,
                     headers=hdrs,
                     cookies=cookies,
@@ -295,7 +390,12 @@ class ProxyFetcher:
                     # страница с формой возраста: отправляем форму и повторяем GET уже с cookie
                     if r.status_code == 200 and not age_done and AGE_MARK in r.text:
                         age_done = True
-                        self._pass_age_gate(slot, r.text, cur, hdrs, cookies, timeout)
+                        if self._pass_age_gate(
+                            slot, ws, r.text, cur, hdrs, cookies, timeout
+                        ):
+                            self._remember_age_cookies(slot, ws)
+                        else:
+                            slot.age_cookies = None
                         continue
                     break
                 loc = r.headers.get("Location")
@@ -304,39 +404,49 @@ class ProxyFetcher:
                 nxt = urljoin(cur, loc)
                 hops.append(f"{r.status_code} {cur}")
                 if nxt == cur or len(hops) > MAX_HOPS:
-                    slot.used += 1
+                    ws.used += 1
                     logger.warning(
-                        f"\nБЛОК цикл редиректов | {_mask(slot.proxy)} | запросов до блока: {slot.used} "
+                        f"БЛОК цикл редиректов | {_mask(slot.proxy)} | запросов до блока: {ws.used} "
                         f"| прокси на отдыхе: {self._resting()} | цепочка: {' -> '.join(hops)} -> {nxt}"
                     )
-                    return "block", None, FREEZE
+                    return "block", None, self._after_block()
                 cur = nxt
         except _NET_ERRORS as e:
-            slot.net_errors += 1
-            logger.warning(f"{type(e).__name__} | {_mask(slot.proxy)} | {url}")
-            rest = REST_NET if slot.net_errors >= 3 else 0.0
+            with self._cond:
+                slot.net_errors += 1
+                err_cnt = slot.net_errors
+            slot.reset_worker_session()
+            logger.warning(
+                f"{type(e).__name__} ({err_cnt}) | {_mask(slot.proxy)} | {url}"
+            )
+            # Одиночная ошибка - только пересоздаём сессию этого потока.
+            # Вторая и далее подряд (обычно смена IP: падают все потоки разом) - слот
+            # уходит на отдых, и все потоки пересоздают сессии, а не бьются в мёртвый канал.
+            rest = 0.0 if err_cnt < 2 else min(NET_REST_STEP * err_cnt, REST_NET)
             return "net", None, rest
         except Exception as e:
             logger.warning(f"{type(e).__name__} | {_mask(slot.proxy)} | {url}")
             return "other", None, 0.0
 
-        slot.net_errors = 0
-        slot.used += 1
+        with self._cond:
+            slot.net_errors = 0
+        ws.used += 1
         if r.status_code == 200:
             if AGE_MARK in r.text:
                 logger.warning(
                     f"Возрастная форма не пройдена | {_mask(slot.proxy)} | {url}"
                 )
+                slot.age_cookies = None
                 return "other", None, 0.0
             return "ok", r.text, 0.0
         if r.status_code == 404:
             return "404", "404", 0.0
         if r.status_code in BLOCK_CODES:
             logger.warning(
-                f"\nБЛОК HTTP {r.status_code} | {_mask(slot.proxy)} | запросов до блока: {slot.used} "
+                f"БЛОК HTTP {r.status_code} | {_mask(slot.proxy)} | запросов до блока: {ws.used} "
                 f"| прокси на отдыхе: {self._resting()} | {url}"
             )
-            return "block", None, FREEZE
+            return "block", None, self._after_block()
         return "other", None, 0.0
 
     # ---------- публичный метод ----------
@@ -354,27 +464,27 @@ class ProxyFetcher:
             try:
                 outcome, payload, rest = self._request(slot, url, headers, cookies)
                 if outcome in ("ok", "404"):
-                    if REST_PLANNED and slot.used >= slot.limit:
-                        rest = REST_PLANNED
-                        slot.limit = random.randint(BATCH_MIN, BATCH_MAX)
+                    ws = slot.get_worker_session()
+                    if REST_PLANNED and ws.used >= ws.limit:
+                        slot.reset_worker_session()
                     return payload
                 if outcome == "block":
                     block_fails += 1
                 else:
                     err_fails += 1
             finally:
-                if rest:  # любой отдых/заморозка = новая сессия потом
-                    slot.close()
+                if rest:
+                    slot.reset_worker_session()
                 self._release(slot, rest)
 
             if block_fails >= MAX_REDIRECT_FAILS:
-                logger.error(f"блок на {block_fails} прокси, пропуск: {url}")
+                logger.error(f"блок на {block_fails} попытках, пропуск: {url}")
                 return None
             if err_fails >= MAX_ERR_FAILS:
                 logger.error(f"слишком много ошибок, пропуск: {url}")
                 return None
 
-        logger.error(f"\nВсе прокси недоступны {max_wait:.0f} c, пропуск: {url}")
+        logger.error(f"Прокси недоступен {max_wait:.0f} c, пропуск: {url}")
         return None
 
 

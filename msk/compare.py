@@ -69,7 +69,6 @@ def to_check_item(item):
         if universal_article in unique_article:  # check on parse was
             item["stock"] = unique_article[universal_article][0]
             item["price"] = unique_article[universal_article][1]
-            count += 1
             return
 
         link = f"{BASE_URL}/book/{universal_article[:-2]}"
@@ -159,14 +158,14 @@ async def get_compare():
     wb_sample = prepare_to_daily_parse(prefix="msk")
     sample.extend(wb_sample)
 
-    with ThreadPoolExecutor(max_workers=20) as executor:
+    with ThreadPoolExecutor(max_workers=6) as executor:
         for item in sample:
             executor.submit(to_check_item, item)
 
     print()  # empty print for clear info visualization
     logger.warning("Start reparse error")
 
-    with ThreadPoolExecutor(max_workers=20) as executor:
+    with ThreadPoolExecutor(max_workers=3) as executor:
         for item in sample:
             if item["stock"] == "error":
                 executor.submit(to_check_item, item)
