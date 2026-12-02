@@ -38,7 +38,7 @@ AGE_DATE = {"Day": "1", "Month": "1", "Year": "1990"}  # имена полей �
 CACHE_AGE_COOKIES = False
 
 # ---------- параметры под 1 ротируемый прокси ----------
-MAX_PER_PROXY = 6  # сколько параллельных запросов может идти через 1 прокси
+MAX_PER_PROXY = 3  # сколько параллельных запросов может идти через 1 прокси
 PAUSE = (0.2, 0.5)  # минимальная пауза перед запросом для максимума запросов, с
 BATCH_MIN, BATCH_MAX = (
     25,
@@ -47,10 +47,13 @@ BATCH_MIN, BATCH_MAX = (
 FIRST_BATCH = (8, 30)  # первая пачка короче: сессии не обновляются одновременно
 REST_PLANNED = 0  # плановый отдых после пачки, с (0 = выключен)
 FREEZE = 120  # заморозка при блокировке, с, если НЕТ ссылки смены IP
-REST_NET = 15  # максимальный отдых слота при серии сетевых ошибок, с
-NET_REST_STEP = 2  # отдых = NET_REST_STEP * (ошибок подряд), но не больше REST_NET
-CONNECT_TIMEOUT = 5  # таймаут установки соединения, с
-READ_TIMEOUT = 10  # таймаут ответа, с
+CONNECT_TIMEOUT = 4  # таймаут установки соединения, с
+READ_TIMEOUT = 6  # таймаут ответа, с (запрос, пойманный ротацией IP, висит ровно столько)
+# После сетевой ошибки слот закрывается, и один поток опрашивает прокси лёгким запросом,
+# пока канал не оживёт (смена IP завершилась); тогда слот сразу открывается для всех.
+PROBE_URL = "https://www.moscowbooks.ru/robots.txt"  # годится любой ответ сайта, даже 404
+PROBE_INTERVAL = 1.0  # пауза между неудачными пробами, с
+RECOVER_MAX = 90  # сколько максимум ждать возвращения прокси, с
 # Раздельные (connect, read) таймауты для curl_cffi. Если на вашей версии curl_cffi
 # падает с TypeError/другой ошибкой на таймаутах - поставьте False (будет 8 с общий).
 CFFI_SPLIT_TIMEOUT = True
@@ -63,9 +66,7 @@ WAIT_LOG = 60  # если все слоты заняты/на отдыхе до�
 # ---------- принудительная смена IP при блоке ----------
 # Ссылка смены IP берётся из переменной окружения PROXY_ROTATE_URL (.env).
 # Если переменная пуста - при блоке слот замораживается на FREEZE секунд.
-ROTATE_MIN_INTERVAL = (
-    30  # не дёргать ссылку чаще, чем раз в N секунд (лимит провайдера)
-)
+ROTATE_MIN_INTERVAL = 30  # не дёргать ссылку чаще, чем раз в N секунд (лимит провайдера)
 ROTATE_WAIT = 8  # пауза слота после смены IP, с
 
 REDIRECT_CODES = (301, 302, 303, 307, 308)
@@ -192,6 +193,7 @@ class _Slot:
         "net_errors",
         "epoch",
         "age_cookies",
+        "recovering",
         "_local",
     )
 
@@ -201,6 +203,7 @@ class _Slot:
         self.active = 0
         self.net_errors = 0
         self.epoch = 0
+        self.recovering = False
         self.age_cookies: dict | None = None
         self._local = threading.local()
 
@@ -265,6 +268,56 @@ class ProxyFetcher:
                     logger.error(f"Не удалось сменить IP: {type(e).__name__}")
                     return FREEZE
         return ROTATE_WAIT
+
+    # ---------- восстановление после обрыва ----------
+    def _recover(self, slot: _Slot):
+        """Закрывает слот и ждёт, пока прокси снова начнёт отвечать (новый IP), затем открывает его.
+
+        Если первая же проба успешна, это был одиночный таймаут: ничего не ломаем.
+        Если проб не прошла хотя бы одна, считаем, что была смена IP, и все потоки
+        пересоздают сессии (старые соединения мертвы).
+        """
+        with self._cond:
+            if slot.recovering:  # другой поток уже проверяет канал
+                return
+            slot.recovering = True
+            prev_avail = slot.avail_at
+            slot.avail_at = time.time() + RECOVER_MAX  # пока идёт проверка, слот закрыт
+        started = time.time()
+        outage = False
+        timeout = (3, 5) if (not _USE_CFFI or CFFI_SPLIT_TIMEOUT) else 5
+        try:
+            while time.time() - started < RECOVER_MAX:
+                probe = None
+                try:
+                    probe = _WorkerSession(slot.proxy)
+                    probe.session.get(PROBE_URL, timeout=timeout, allow_redirects=False)
+                    break  # любой HTTP-ответ означает, что канал жив
+                except _NET_ERRORS:
+                    outage = True
+                    time.sleep(PROBE_INTERVAL)
+                except Exception as e:
+                    logger.warning(f"Проба прокси: {type(e).__name__}")
+                    break
+                finally:
+                    if probe is not None:
+                        probe.close()
+            else:
+                logger.error(
+                    f"Прокси {_mask(slot.proxy)} не ответил за {RECOVER_MAX} c"
+                )
+        finally:
+            with self._cond:
+                slot.recovering = False
+                slot.avail_at = prev_avail if prev_avail > time.time() else 0.0
+                if outage:
+                    slot.epoch += 1
+                    slot.net_errors = 0
+                self._cond.notify_all()
+        if outage:
+            logger.warning(
+                f"Прокси {_mask(slot.proxy)} снова отвечает через {time.time() - started:.0f} c"
+            )
 
     # ---------- выдача прокси ----------
     def _acquire(self, deadline: float) -> _Slot | None:
@@ -419,11 +472,8 @@ class ProxyFetcher:
             logger.warning(
                 f"{type(e).__name__} ({err_cnt}) | {_mask(slot.proxy)} | {url}"
             )
-            # Одиночная ошибка - только пересоздаём сессию этого потока.
-            # Вторая и далее подряд (обычно смена IP: падают все потоки разом) - слот
-            # уходит на отдых, и все потоки пересоздают сессии, а не бьются в мёртвый канал.
-            rest = 0.0 if err_cnt < 2 else min(NET_REST_STEP * err_cnt, REST_NET)
-            return "net", None, rest
+            # Отдыхом слота теперь управляет _recover() (проба канала), вызывается из fetch().
+            return "net", None, 0.0
         except Exception as e:
             logger.warning(f"{type(e).__name__} | {_mask(slot.proxy)} | {url}")
             return "other", None, 0.0
@@ -461,6 +511,7 @@ class ProxyFetcher:
             if slot is None:
                 break
             rest = 0.0
+            ep0 = slot.epoch  # если эпоха сменилась, пока шёл запрос, обрыв уже обработан другим потоком
             try:
                 outcome, payload, rest = self._request(slot, url, headers, cookies)
                 if outcome in ("ok", "404"):
@@ -472,6 +523,8 @@ class ProxyFetcher:
                     block_fails += 1
                 else:
                     err_fails += 1
+                    if outcome == "net" and slot.epoch == ep0:
+                        self._recover(slot)
             finally:
                 if rest:
                     slot.reset_worker_session()
