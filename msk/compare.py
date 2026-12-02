@@ -291,7 +291,6 @@ def main():
 
 
 def super_main():
-    main()
     # schedule.every().day.at("12:00").do(main)
     schedule.every().day.at("04:00").do(main)
 
