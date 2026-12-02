@@ -4,6 +4,7 @@ import pickle
 import sys
 import os
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 import schedule
@@ -55,7 +56,7 @@ excel.ExcelFormatter.header_style = None
 
 count = 1
 error_count = 0
-unique_article: dict[str, tuple] = {}  # article: (stock, price, confirmed)
+unique_article: dict[str, tuple] = {}  # article: (stock, price, confirmed, zero_reason)
 
 
 def _is_positive_stock(stock) -> bool:
@@ -75,9 +76,12 @@ def to_check_item(item):
         universal_article = article_adapter(item["article"])
 
         if universal_article in unique_article:  # check on parse was
-            item["stock"], item["price"], item["confirmed"] = unique_article[
-                universal_article
-            ]
+            (
+                item["stock"],
+                item["price"],
+                item["confirmed"],
+                item["_zero_reason"],
+            ) = unique_article[universal_article]
             return
 
         link = f"{BASE_URL}/book/{universal_article[:-2]}"
@@ -87,41 +91,61 @@ def to_check_item(item):
             item["stock"] = "0"
             item["price"] = None
             item["confirmed"] = True
+            item["_zero_reason"] = "404"
             unique_article[universal_article] = (
                 item["stock"],
                 item["price"],
                 item["confirmed"],
+                item["_zero_reason"],
             )
             return
         if not isinstance(response, str):
             item["stock"] = "error"
             item["confirmed"] = False
+            item["_zero_reason"] = "proxy_error"
             error_count += 1
             return
 
         soup = bs(response, "lxml")
         script_index = 1
 
+        h1 = soup.find("h1")
+        if not h1 and "window.MbPageInfo =" not in response:
+            title_tag = soup.find("title")
+            page_title = title_tag.text.strip() if title_tag else "no_title"
+            logger.warning(
+                f"Не карточка книги (200 OK) | title={page_title!r} | len={len(response)} | {link}"
+            )
+            item["stock"] = "error"
+            item["confirmed"] = False
+            item["_zero_reason"] = "bad_html"
+            error_count += 1
+            return
+
         if not soup.find("div", class_="book__buy"):
             item["stock"] = "0"
             item["price"] = None
             item["confirmed"] = True
+            item["_zero_reason"] = "no_book_buy"
             unique_article[universal_article] = (
                 item["stock"],
                 item["price"],
                 item["confirmed"],
+                item["_zero_reason"],
             )
             return
 
-        book_title = soup.find("h1").text.strip()
+        book_title = h1.text.strip() if h1 else ""
         if check_religions_book(book_title):
             item["stock"] = "0"
             item["price"] = None
             item["confirmed"] = True
+            item["_zero_reason"] = "religion"
             unique_article[universal_article] = (
                 item["stock"],
                 item["price"],
                 item["confirmed"],
+                item["_zero_reason"],
             )
             return
 
@@ -139,8 +163,13 @@ def to_check_item(item):
         need_data_dict = eval(a[:-1])["Products"][0]
         stock = need_data_dict["Stock"]
         status_in_stock = soup.find("span", class_="instock1")
-        if stock == 9999 or not status_in_stock:
+        zero_reason = None
+        if stock == 9999:
             item["stock"] = "0"
+            zero_reason = "stock_9999"
+        elif not status_in_stock:
+            item["stock"] = "0"
+            zero_reason = "no_instock1"
         elif stock == 9999999:
             item["stock"] = "1"
         else:
@@ -152,19 +181,23 @@ def to_check_item(item):
             item["price"] = price
             if int(price) >= 40_000:
                 item["stock"] = "0"
+                zero_reason = "price_40k"
         else:
             item["price"] = None
 
         item["confirmed"] = True
+        item["_zero_reason"] = zero_reason
         unique_article[universal_article] = (
             item["stock"],
             item["price"],
             item["confirmed"],
+            item["_zero_reason"],
         )
 
     except Exception as e:
         item["stock"] = "error"
         item["confirmed"] = False
+        item["_zero_reason"] = "parse_exception"
         error_count += 1
         logger.exception(f"ERROR with {link}")
     finally:
@@ -210,11 +243,16 @@ async def get_compare():
     error_count = 0
     unique_article.clear()
 
+    zero_reasons: Counter = Counter()
     for item in sample:
         if item["stock"] == "error" or item["stock"] == "" or item["stock"] is None:
             item["stock"] = "0"
             item["price"] = None
             item["confirmed"] = False
+            if not item.get("_zero_reason"):
+                item["_zero_reason"] = "proxy_error"
+        if str(item["stock"]) == "0":
+            zero_reasons[item.get("_zero_reason") or "other"] += 1
 
     checker = quantity_checker(sample)
     if checker:
@@ -232,9 +270,10 @@ async def get_compare():
             if _is_positive_stock(i["stock"]) or i.get("confirmed", False)
         ]
 
-    # Убираем служебный флаг, чтобы не попал в API или Excel
+    # Убираем служебные флаги, чтобы не попали в API или Excel
     for item in sample:
         item.pop("confirmed", None)
+        item.pop("_zero_reason", None)
 
     wb_items = []
     msk_ozon_items = []
@@ -281,6 +320,23 @@ async def get_compare():
     await tg_send_files([without_del_path, del_path], subject="Москва")
 
     # archive_items_stock_to_zero(prefix="msk")
+    reasons_summary = ", ".join(
+        f"{k}={zero_reasons.get(k, 0)}"
+        for k in (
+            "404",
+            "no_book_buy",
+            "no_instock1",
+            "stock_9999",
+            "religion",
+            "price_40k",
+            "bad_html",
+            "proxy_error",
+            "parse_exception",
+        )
+    )
+    logger.info(
+        f"Нули по причинам (всего {sum(zero_reasons.values())}): {reasons_summary}"
+    )
     print(f"\n{'----------' * 5}\n")
 
 

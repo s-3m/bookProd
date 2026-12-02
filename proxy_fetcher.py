@@ -482,6 +482,11 @@ class ProxyFetcher:
             slot.net_errors = 0
         ws.used += 1
         if r.status_code == 200:
+            if "/book/" in url and "/book/" not in cur:
+                logger.warning(
+                    f"Редирект со страницы книги | {_mask(slot.proxy)} | {url} -> {cur}"
+                )
+                return "other", None, 0.0
             if AGE_MARK in r.text:
                 logger.warning(
                     f"Возрастная форма не пройдена | {_mask(slot.proxy)} | {url}"
