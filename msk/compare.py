@@ -158,7 +158,7 @@ async def get_compare():
     wb_sample = prepare_to_daily_parse(prefix="msk")
     sample.extend(wb_sample)
 
-    with ThreadPoolExecutor(max_workers=6) as executor:
+    with ThreadPoolExecutor(max_workers=3) as executor:
         for item in sample:
             executor.submit(to_check_item, item)
 
@@ -238,7 +238,8 @@ def main():
 
 
 def super_main():
-    schedule.every().day.at("12:00").do(main)
+    main()
+    # schedule.every().day.at("12:00").do(main)
     schedule.every().day.at("04:00").do(main)
 
     while True:
