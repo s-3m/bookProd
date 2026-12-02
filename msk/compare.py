@@ -55,7 +55,14 @@ excel.ExcelFormatter.header_style = None
 
 count = 1
 error_count = 0
-unique_article: dict[str, tuple] = {}  # article: (stock, price)
+unique_article: dict[str, tuple] = {}  # article: (stock, price, confirmed)
+
+
+def _is_positive_stock(stock) -> bool:
+    try:
+        return int(stock) > 0
+    except (TypeError, ValueError):
+        return False
 
 
 def to_check_item(item):
@@ -63,12 +70,14 @@ def to_check_item(item):
     global error_count
     global unique_article
 
+    link = ""
     try:
         universal_article = article_adapter(item["article"])
 
         if universal_article in unique_article:  # check on parse was
-            item["stock"] = unique_article[universal_article][0]
-            item["price"] = unique_article[universal_article][1]
+            item["stock"], item["price"], item["confirmed"] = unique_article[
+                universal_article
+            ]
             return
 
         link = f"{BASE_URL}/book/{universal_article[:-2]}"
@@ -77,60 +86,85 @@ def to_check_item(item):
         if response == "404":
             item["stock"] = "0"
             item["price"] = None
+            item["confirmed"] = True
+            unique_article[universal_article] = (
+                item["stock"],
+                item["price"],
+                item["confirmed"],
+            )
             return
         if not isinstance(response, str):
             item["stock"] = "error"
+            item["confirmed"] = False
             error_count += 1
             return
+
         soup = bs(response, "lxml")
         script_index = 1
 
         if not soup.find("div", class_="book__buy"):
             item["stock"] = "0"
             item["price"] = None
+            item["confirmed"] = True
+            unique_article[universal_article] = (
+                item["stock"],
+                item["price"],
+                item["confirmed"],
+            )
             return
 
-        else:
-            book_title = soup.find("h1").text.strip()
-            if check_religions_book(book_title):
-                item["stock"] = "0"
-                item["price"] = None
-                return
-
-            need_element = soup.find_all("script")
-            for index, i in enumerate(need_element):
-                if "window.MbPageInfo =" in i.text:
-                    script_index = index
-                    break
-            a = (
-                need_element[script_index]
-                .text.split("MbPageInfo = ")[1]
-                .replace("false", "False")
-                .replace("true", "True")
+        book_title = soup.find("h1").text.strip()
+        if check_religions_book(book_title):
+            item["stock"] = "0"
+            item["price"] = None
+            item["confirmed"] = True
+            unique_article[universal_article] = (
+                item["stock"],
+                item["price"],
+                item["confirmed"],
             )
-            need_data_dict = eval(a[:-1])["Products"][0]
-            stock = need_data_dict["Stock"]
-            status_in_stock = soup.find("span", class_="instock1")
-            if stock == 9999 or not status_in_stock:
-                item["stock"] = "0"
-            elif stock == 9999999:
-                item["stock"] = "1"
-            else:
-                item["stock"] = stock
+            return
+
+        need_element = soup.find_all("script")
+        for index, i in enumerate(need_element):
+            if "window.MbPageInfo =" in i.text:
+                script_index = index
+                break
+        a = (
+            need_element[script_index]
+            .text.split("MbPageInfo = ")[1]
+            .replace("false", "False")
+            .replace("true", "True")
+        )
+        need_data_dict = eval(a[:-1])["Products"][0]
+        stock = need_data_dict["Stock"]
+        status_in_stock = soup.find("span", class_="instock1")
+        if stock == 9999 or not status_in_stock:
+            item["stock"] = "0"
+        elif stock == 9999999:
+            item["stock"] = "1"
+        else:
+            item["stock"] = stock
 
         price = soup.find("div", class_="book__price")
         if price:
             price = price.text.strip().replace("\xa0", "")
             item["price"] = price
             if int(price) >= 40_000:
-                item["stock"] = 0
+                item["stock"] = "0"
         else:
             item["price"] = None
 
-        unique_article[universal_article] = (item["stock"], item["price"])
+        item["confirmed"] = True
+        unique_article[universal_article] = (
+            item["stock"],
+            item["price"],
+            item["confirmed"],
+        )
 
     except Exception as e:
         item["stock"] = "error"
+        item["confirmed"] = False
         error_count += 1
         logger.exception(f"ERROR with {link}")
     finally:
@@ -180,38 +214,57 @@ async def get_compare():
         if item["stock"] == "error" or item["stock"] == "" or item["stock"] is None:
             item["stock"] = "0"
             item["price"] = None
+            item["confirmed"] = False
 
     checker = quantity_checker(sample)
     if checker:
-        wb_items = []
-        msk_ozon_items = []
-        # chit_msk_ozon_items = []
-        for i in sample:
-            if i.get("marketplace") == "wb":
-                wb_items.append(i)
-            # elif "link" in i.keys():
-            #     chit_msk_ozon_items.append(i)
-            else:
-                msk_ozon_items.append(i)
+        items_to_push = sample
+    else:
+        logger.warning(
+            "Detected too many ZERO items — pushing only positive and confirmed zero stocks"
+        )
+        await tg_send_msg(
+            "'Москва' (частичный пуш: положительные + подтверждённые нули)"
+        )
+        items_to_push = [
+            i
+            for i in sample
+            if _is_positive_stock(i["stock"]) or i.get("confirmed", False)
+        ]
 
-        # Push to OZON with API
+    # Убираем служебный флаг, чтобы не попал в API или Excel
+    for item in sample:
+        item.pop("confirmed", None)
+
+    wb_items = []
+    msk_ozon_items = []
+    # chit_msk_ozon_items = []
+    for i in items_to_push:
+        if i.get("marketplace") == "wb":
+            wb_items.append(i)
+        # elif "link" in i.keys():
+        #     chit_msk_ozon_items.append(i)
+        else:
+            msk_ozon_items.append(i)
+
+    # Push to OZON with API
+    if msk_ozon_items:
         separate_records = separate_records_to_client_id(msk_ozon_items)
         # msk_in_chit_gor_separate_records = separate_records_to_client_id(
         #     chit_msk_ozon_items
         # )
-        logger.info("Start push to ozon")
+        logger.info(f"Start push to ozon ({len(msk_ozon_items)} items)")
         start_push_to_ozon(separate_records, prefix="msk")
         # start_push_to_ozon(msk_in_chit_gor_separate_records, prefix="chit_gor")
         logger.success("Data was pushed to ozon")
 
-        # Push to WB with API
-        # for i in wb_items:
-        #     if i["stock"] in ("1", "0", 1, 0):
-        #         i["stock"] = 0
+    # Push to WB with API
+    # for i in wb_items:
+    #     if i["stock"] in ("1", "0", 1, 0):
+    #         i["stock"] = 0
+    if wb_items:
+        logger.info(f"Start push to wb ({len(wb_items)} items)")
         push_stock_to_wb(wb_items)
-    else:
-        logger.warning("Detected too many ZERO items")
-        await tg_send_msg("'Москва'")
 
     # TG send
     logger.info("Preparing files for sending")
@@ -228,7 +281,7 @@ async def get_compare():
     await tg_send_files([without_del_path, del_path], subject="Москва")
 
     # archive_items_stock_to_zero(prefix="msk")
-    print(f"\n{"----------" * 5}\n")
+    print(f"\n{'----------' * 5}\n")
 
 
 def main():
