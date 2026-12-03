@@ -38,13 +38,14 @@ AGE_DATE = {"Day": "1", "Month": "1", "Year": "1990"}  # имена полей �
 CACHE_AGE_COOKIES = False
 
 # ---------- параметры под 1 ротируемый прокси ----------
-MAX_PER_PROXY = 3  # сколько параллельных запросов может идти через 1 прокси
-PAUSE = (0.2, 0.5)  # минимальная пауза перед запросом для максимума запросов, с
+MAX_PER_PROXY = 2  # сколько параллельных запросов может идти через 1 прокси
+PAUSE = (0.6, 1.0)  # пауза перед запросом, с
 BATCH_MIN, BATCH_MAX = (
-    25,
-    30,
-)  # запросов на сессию до пересоздания (если включён плановый отдых)
-FIRST_BATCH = (8, 30)  # первая пачка короче: сессии не обновляются одновременно
+    40,
+    50,
+)  # запросов на сессию до пересоздания (сброс cookie/сессии)
+FIRST_BATCH = (20, 45)  # первая пачка короче: сессии не обновляются одновременно
+RESET_SESSION_AFTER_BATCH = True  # пересоздавать сессию после пачки (без паузы)
 REST_PLANNED = 0  # плановый отдых после пачки, с (0 = выключен)
 FREEZE = 120  # заморозка при блокировке, с, если НЕТ ссылки смены IP
 CONNECT_TIMEOUT = 4  # таймаут установки соединения, с
@@ -52,12 +53,15 @@ READ_TIMEOUT = 6  # таймаут ответа, с (запрос, пойман�
 # После сетевой ошибки слот закрывается, и один поток опрашивает прокси лёгким запросом,
 # пока канал не оживёт (смена IP завершилась); тогда слот сразу открывается для всех.
 PROBE_URL = "https://www.moscowbooks.ru/robots.txt"  # годится любой ответ сайта, даже 404
-PROBE_INTERVAL = 1.0  # пауза между неудачными пробами, с
-RECOVER_MAX = 90  # сколько максимум ждать возвращения прокси, с
+PROBE_INTERVAL = 1.0  # пауза между неудачными пробами при обрыве сети, с
+RECOVER_MAX = 90  # сколько максимум ждать возвращения прокси при обрыве, с
+# Умное ожидание смены IP при /userconfirm (капча)
+BLOCK_PROBE_INTERVAL = 7.0  # пауза между пробами смены IP при /userconfirm, с
+BLOCK_RECOVER_MAX = 150  # сколько максимум ждать смены IP при /userconfirm, с
 # Раздельные (connect, read) таймауты для curl_cffi. Если на вашей версии curl_cffi
 # падает с TypeError/другой ошибкой на таймаутах - поставьте False (будет 8 с общий).
 CFFI_SPLIT_TIMEOUT = True
-MAX_REDIRECT_FAILS = 2  # сколько блоков поймал URL, прежде чем его пропустят
+MAX_REDIRECT_FAILS = 3  # сколько блоков поймал URL, прежде чем его пропустят
 MAX_ERR_FAILS = 5  # повторов URL при сетевых/5xx ошибках
 MAX_WAIT = 10 * 60  # сколько один URL готов ждать свободный слот, с
 MAX_HOPS = 5  # максимум редиректов в одной цепочке
@@ -152,9 +156,13 @@ class _WorkerSession:
 
     __slots__ = ("session", "used", "limit", "ua", "target")
 
-    def __init__(self, proxy: str, cookies: dict | None = None):
+    def __init__(self, proxy: str, cookies: dict | None = None, first: bool = False):
         self.used = 0
-        self.limit = random.randint(*FIRST_BATCH)
+        self.limit = (
+            random.randint(*FIRST_BATCH)
+            if first
+            else random.randint(BATCH_MIN, BATCH_MAX)
+        )
         self.ua = None
         self.target = None
         proxies = {"http": proxy, "https": proxy}
@@ -211,10 +219,11 @@ class _Slot:
         ws: _WorkerSession | None = getattr(self._local, "ws", None)
         ws_epoch: int = getattr(self._local, "epoch", -1)
         if ws is None or ws_epoch != self.epoch:
+            first = ws is None and ws_epoch == -1
             if ws is not None:
                 ws.close()
             cookies = self.age_cookies if CACHE_AGE_COOKIES else None
-            ws = _WorkerSession(self.proxy, cookies)
+            ws = _WorkerSession(self.proxy, cookies, first=first)
             self._local.ws = ws
             self._local.epoch = self.epoch
         return ws
@@ -317,6 +326,75 @@ class ProxyFetcher:
         if outage:
             logger.warning(
                 f"Прокси {_mask(slot.proxy)} снова отвечает через {time.time() - started:.0f} c"
+            )
+
+    # ---------- умное ожидание смены IP при /userconfirm ----------
+    def _wait_ip_change(self, slot: _Slot, probe_url: str, headers: dict | None, cookies):
+        """Закрывает слот и раз в BLOCK_PROBE_INTERVAL с проверяет, пропал ли /userconfirm.
+
+        Как только редирект на /userconfirm исчез (провайдер сменил IP), сразу открывает
+        слот для всех потоков и сбрасывает сессии.
+        """
+        with self._cond:
+            if slot.recovering:  # другой поток уже ждёт смену IP
+                return
+            slot.recovering = True
+            slot.avail_at = time.time() + BLOCK_RECOVER_MAX
+        started = time.time()
+        recovered = False
+        timeout = _timeout()
+        logger.warning(
+            f"Ждём смену IP (проба каждые {BLOCK_PROBE_INTERVAL:.0f} c) | {_mask(slot.proxy)}"
+        )
+        try:
+            while time.time() - started < BLOCK_RECOVER_MAX:
+                time.sleep(BLOCK_PROBE_INTERVAL)
+                probe = None
+                try:
+                    probe = _WorkerSession(slot.proxy)
+                    hdrs = self._headers_for(probe, headers)
+                    r = probe.session.get(
+                        probe_url,
+                        headers=hdrs,
+                        cookies=cookies,
+                        timeout=timeout,
+                        allow_redirects=False,
+                    )
+                    if r.status_code in BLOCK_CODES:
+                        continue
+                    if r.status_code in REDIRECT_CODES:
+                        loc = r.headers.get("Location", "")
+                        nxt = urljoin(probe_url, loc) if loc else ""
+                        if "/userconfirm" in nxt.lower():
+                            continue
+                        if "/book/" in probe_url and "/book/" not in nxt:
+                            continue
+                    # 200 / 404 / нормальный редирект внутри /book/ — IP чистый
+                    recovered = True
+                    break
+                except _NET_ERRORS:
+                    # Во время самой смены IP возможен кратковременный обрыв — это хороший знак
+                    continue
+                except Exception as e:
+                    logger.warning(f"Проба смены IP: {type(e).__name__}")
+                    continue
+                finally:
+                    if probe is not None:
+                        probe.close()
+            else:
+                logger.error(
+                    f"Прокси {_mask(slot.proxy)} не вышел из /userconfirm за {BLOCK_RECOVER_MAX} c"
+                )
+        finally:
+            with self._cond:
+                slot.recovering = False
+                slot.avail_at = 0.0
+                slot.epoch += 1
+                slot.net_errors = 0
+                self._cond.notify_all()
+        if recovered:
+            logger.success(
+                f"IP сменился (выход из /userconfirm) за {time.time() - started:.0f} c | {_mask(slot.proxy)}"
             )
 
     # ---------- выдача прокси ----------
@@ -422,7 +500,7 @@ class ProxyFetcher:
 
     # ---------- один запрос через выбранный прокси ----------
     def _request(self, slot: _Slot, url, headers, cookies):
-        """Возвращает (outcome, payload, rest). outcome: ok | 404 | block | net | other."""
+        """Возвращает (outcome, payload, rest). outcome: ok | 404 | userconfirm | block | net | other."""
         ws = slot.get_worker_session()
         if PAUSE[1] > 0:
             time.sleep(random.uniform(*PAUSE))
@@ -455,6 +533,12 @@ class ProxyFetcher:
                 if not loc:
                     break
                 nxt = urljoin(cur, loc)
+                if "/userconfirm" in nxt.lower():
+                    ws.used += 1
+                    logger.warning(
+                        f"БЛОК /userconfirm | {_mask(slot.proxy)} | запросов в сессии: {ws.used} | {url}"
+                    )
+                    return "userconfirm", None, 0.0
                 hops.append(f"{r.status_code} {cur}")
                 if nxt == cur or len(hops) > MAX_HOPS:
                     ws.used += 1
@@ -486,7 +570,7 @@ class ProxyFetcher:
                 logger.warning(
                     f"Редирект со страницы книги | {_mask(slot.proxy)} | {url} -> {cur}"
                 )
-                return "other", None, 0.0
+                return "userconfirm", None, 0.0
             if AGE_MARK in r.text:
                 logger.warning(
                     f"Возрастная форма не пройдена | {_mask(slot.proxy)} | {url}"
@@ -521,10 +605,15 @@ class ProxyFetcher:
                 outcome, payload, rest = self._request(slot, url, headers, cookies)
                 if outcome in ("ok", "404"):
                     ws = slot.get_worker_session()
-                    if REST_PLANNED and ws.used >= ws.limit:
+                    if (REST_PLANNED or RESET_SESSION_AFTER_BATCH) and ws.used >= ws.limit:
                         slot.reset_worker_session()
                     return payload
-                if outcome == "block":
+                if outcome == "userconfirm":
+                    block_fails += 1
+                    slot.reset_worker_session()
+                    if slot.epoch == ep0:
+                        self._wait_ip_change(slot, url, headers, cookies)
+                elif outcome == "block":
                     block_fails += 1
                 else:
                     err_fails += 1
