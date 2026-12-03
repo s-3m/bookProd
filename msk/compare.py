@@ -225,14 +225,14 @@ async def get_compare():
     wb_sample = prepare_to_daily_parse(prefix="msk")
     sample.extend(wb_sample)
 
-    with ThreadPoolExecutor(max_workers=3) as executor:
+    with ThreadPoolExecutor(max_workers=8) as executor:
         for item in sample:
             executor.submit(to_check_item, item)
 
     print()  # empty print for clear info visualization
     logger.warning("Start reparse error")
 
-    with ThreadPoolExecutor(max_workers=3) as executor:
+    with ThreadPoolExecutor(max_workers=8) as executor:
         for item in sample:
             if item["stock"] == "error":
                 executor.submit(to_check_item, item)
