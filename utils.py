@@ -367,6 +367,7 @@ def write_result_files(
 ):
     logger.info(f"Total result before writing - {len(all_books_result)}")
     result_df = pd.DataFrame(all_books_result)
+    result_df.map(clean_excel_text)
     result_df.to_excel(
         f"{base_dir}/result/{prefix}_all_raw.xlsx", index=False, engine="openpyxl"
     )
