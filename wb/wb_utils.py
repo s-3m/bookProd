@@ -305,60 +305,18 @@ def push_price_to_wb(items_list: list[dict]):
                 )
 
 
-def reset_stocks_to_zero(
-    prefix: Literal["mg", "chit_gor", "msk", "mdk", "b24"],
-    all_books=True,
-    religions=False,
-    shop: Literal["IBRA", "SRG"] = "ibra",
-):
+def reset_stocks_to_zero(shop: Literal["IBRA", "IBRA2", "IBRA3", "SRG"]):
     """
     Скинуть остатки конкретного магазина на 0 (вывести из продажи). Можно вывести все книги конкретного магазина,
     либо религиозные книги во всех магазинах, в соответствии с переданными параметрами.
-    :param prefix:
-    :param all_books:
-    :param religions:
-    :param shop: Ибрагим или Сергей
+    :param shop: магаз из .env
     :return:
     """
-    all_items_from_db = load_local_db(shop=shop)
-
-    if all_books:
-        shop_items = separate_items_to_store(
-            items_list=all_items_from_db, prefix=prefix
-        )
-        zero_stocks_list = [
-            {
-                "article": item[0],
-                "stock": "0",
-                "price": "",
-                "seller_id": "",
-                "marketplace": "wb",
-                "chrtID": item[1],
-                "nmID": item[2],
-                "link": None,
-                "shop": shop,
-            }
-            for item in shop_items
-        ]
-        push_stock_to_wb(items_list=zero_stocks_list)
-
-    if religions:
-        religin_books = []
-        for item in all_items_from_db:
-            if check_religions_book(item["title"]):
-                religin_books.append(
-                    {
-                        "article": item["vendorCode"],
-                        "stock": "0",
-                        "price": "",
-                        "seller_id": "",
-                        "marketplace": "wb",
-                        "chrtID": item["sizes"][0]["chrtID"],
-                        "link": None,
-                    }
-                )
-        return religin_books
-    return None
+    wb = Wildberries(os.getenv(f"WB_TOKEN_{shop}"))
+    all_items = wb.get_items_list()
+    chrt_id = [i["sizes"][0]["chrtID"] for i in all_items]
+    wb.delete_stock(chrt_id)
+    logger.info(f"Stocks reset for {shop}")
 
 
 def add_characteristics(env_name, characteristics_list: list[dict]):

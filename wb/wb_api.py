@@ -210,7 +210,9 @@ class Wildberries:
                         time.sleep(5)
                         continue
 
-                    logger.warning(f"Ошибка обновления остатков WB - {response.json()} | seller - {shop}")
+                    logger.warning(
+                        f"Ошибка обновления остатков WB - {response.json()} | seller - {shop}"
+                    )
                     break
 
                 except Exception as e:
@@ -249,6 +251,22 @@ class Wildberries:
             )
             time.sleep(1)
             if response.status_code != 200:
+                logger.warning(response.text)
+            else:
+                logger.success(response.text)
+
+    def delete_stock(self, items_list: list[str | int]) -> None:
+        warehouse = self.get_warehouses()[0].get("id")
+        for i in range(0, len(items_list), 1000):
+            body = {"nmIDs": items_list[i : i + 1000]}
+            response = requests.delete(
+                f"https://marketplace-api.wildberries.ru/api/v3/stocks/{warehouse}",
+                headers=self.headers,
+                json=body,
+                timeout=30,
+            )
+            time.sleep(8)
+            if response.status_code != 204:
                 logger.warning(response.text)
             else:
                 logger.success(response.text)
