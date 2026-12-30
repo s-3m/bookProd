@@ -315,6 +315,8 @@ def reset_stocks_to_zero(shop: Literal["IBRA", "IBRA2", "IBRA3", "SRG"]):
     logger.info(f"Resetting stocks for {shop}")
     wb = Wildberries(os.getenv(f"WB_TOKEN_{shop}"))
     all_items = wb.get_items_list()
+    trash_items = wb.get_trash_items_list()
+    all_items.extend(trash_items)
     chrt_id = [i["sizes"][0]["chrtID"] for i in all_items]
     wb.delete_stock(chrt_id)
     logger.info(f"Stocks reset for {shop}")

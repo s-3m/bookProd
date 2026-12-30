@@ -94,6 +94,36 @@ class Wildberries:
 
         return result
 
+    def get_trash_items_list(self) -> list[dict[str, Any]]:
+        endpoint = "https://content-api.wildberries.ru/content/v2/get/cards/trash"
+        result = []
+        limit = 100
+        body = {
+            "settings": {
+                "sort": {"ascending": True},
+                "filter": {
+                    "textSearch": "",
+                },
+                "cursor": {"limit": limit},
+            }
+        }
+
+        while True:
+            raw_list = self._request_with_retry(endpoint, body)
+            cards = raw_list.get("cards") or []
+            result.extend(cards)
+
+            cursor = raw_list.get("cursor") or {}
+            total = cursor.get("total", 0)
+            if total < limit or not cards:
+                break
+
+            body["settings"]["cursor"]["trashedAt"] = cursor["trashedAt"]
+            body["settings"]["cursor"]["nmID"] = cursor["nmID"]
+            time.sleep(0.8)
+
+        return result
+
     def get_items_list_with_prices(
         self, article: str | None = None
     ) -> list[dict[str, Any]]:
