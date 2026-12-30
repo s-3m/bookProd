@@ -1,4 +1,5 @@
 import sys, os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 import time
 
@@ -35,6 +36,10 @@ pandas.io.formats.excel.ExcelFormatter.header_style = None
 
 BASE_URL = "https://www.dkmg.ru"
 USER_AGENT = UserAgent()
+MAX_WORKERS = 5
+AJAX_RETRIES = 4
+AJAX_TIMEOUT = (10, 15)
+
 headers = {
     "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9",
     "user-agent": USER_AGENT.random,
@@ -50,10 +55,31 @@ ajax_headers = {
     "Sec-Fetch-Site": "same-origin",
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 YaBrowser/25.2.0.0 Safari/537.36",
     "X-Requested-With": "XMLHttpRequest",
-    "sec-ch-ua": '"Not A(Brand";v="8", "Chromium";v="132", "YaBrowser";v="25.2", "Yowser";v="2.5"',
+    "sec-ch-ua": '"Not A(Brand";v="8", "Chromium";v="132", "YaBrowser";v="25.2.0.0", "Yowser";v="2.5"',
     "sec-ch-ua-mobile": "?0",
     "sec-ch-ua-platform": '"Windows"',
 }
+
+_thread_local = threading.local()
+
+
+def _get_session() -> requests.Session:
+    session = getattr(_thread_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        session.headers.update(ajax_headers)
+        _thread_local.session = session
+    return session
+
+
+def _reset_session():
+    session = getattr(_thread_local, "session", None)
+    if session is not None:
+        try:
+            session.close()
+        except Exception:
+            pass
+        _thread_local.session = None
 
 
 count = 1
@@ -73,40 +99,48 @@ unique_article: dict[str, tuple] = {}  # article: (stock, price)
 
 
 def get_id_from_ajax(item):
-    error = None
-    for _ in range(10):
+    ajax_url = "https://www.dkmg.ru/ajax/ajax_search.php"
+    term = (
+        item["article"][:-2]
+        if item["article"].endswith(".0")
+        else item["article"]
+    )
+    params = {"term": term}
+
+    for attempt in range(1, AJAX_RETRIES + 1):
         try:
-            ajax_url = "https://www.dkmg.ru/ajax/ajax_search.php"
-
-            params = {
-                "term": (
-                    item["article"][:-2]
-                    if item["article"].endswith(".0")
-                    else item["article"]
-                )
-            }
-
-            response = requests.get(
+            response = _get_session().get(
                 ajax_url,
                 params=params,
-                headers=ajax_headers,
-                timeout=(10, 30),
+                timeout=AJAX_TIMEOUT,
             )
-
             response.raise_for_status()
             ajax_result = response.json()
 
             if ajax_result:
                 item_id = ajax_result[0].get("value")
-
                 if item_id and item_id != "#":
                     item["id"] = item_id.split("/")[-1].strip()
-                    return None
-        except requests.exceptions.HTTPError:
-            error = "HTTPError"
-            time.sleep(5)
-            continue
-    return error
+            # Сервер ответил валидным JSON (нашёл или нет) — повторять 10 раз не нужно
+            return None
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            _reset_session()
+            logger.warning(
+                f"AJAX {type(e).__name__} ({attempt}/{AJAX_RETRIES}) | term={term}"
+            )
+            time.sleep(2 * attempt)
+        except requests.exceptions.HTTPError as e:
+            logger.warning(
+                f"AJAX HTTPError ({attempt}/{AJAX_RETRIES}) | term={term} | {e}"
+            )
+            time.sleep(3 * attempt)
+        except ValueError as e:
+            logger.warning(
+                f"AJAX JSON error ({attempt}/{AJAX_RETRIES}) | term={term} | {e}"
+            )
+            time.sleep(2 * attempt)
+
+    return "RequestError"
 
 
 def get_item_data(item):
@@ -131,9 +165,10 @@ def get_item_data(item):
         if "-" not in item["article"]:
             item["id"] = item["article"][1:]
         if not item["id"]:
-            id = get_id_from_ajax(item)
-            if id == "HTTPError":
+            err = get_id_from_ajax(item)
+            if err:
                 item["stock"] = "error"
+                error_items_count += 1
                 count += 1
                 return
 
@@ -143,7 +178,7 @@ def get_item_data(item):
             count += 1
             return
 
-        full_url = f"{BASE_URL}/tovar/{item["id"]}"
+        full_url = f"{BASE_URL}/tovar/{item['id']}"
         response = sync_fetch_request(full_url, headers)
         if response == "404":
             item["stock"] = "0"
@@ -154,6 +189,7 @@ def get_item_data(item):
         elif not response or response == "ReadTimeout":
             item["stock"] = "error"
             item["price"] = None
+            error_items_count += 1
             count += 1
             return
         soup = bs(response, "lxml")
@@ -184,7 +220,7 @@ def get_item_data(item):
 
         unique_article[universal_article] = (item["stock"], item["price"])
         if "-" in item["article"]:
-            unique_article[f"g{item["id"]}"] = (item["stock"], item["price"])
+            unique_article[f"g{item['id']}"] = (item["stock"], item["price"])
         count += 1
     except Exception as e:
         item["stock"] = "error"
@@ -199,16 +235,16 @@ def get_item_data(item):
 def get_gather_data(sample):
     global error_items_count
 
-    with ThreadPoolExecutor(max_workers=7) as executor:
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
         tasks = []
         for item in sample:
             task = executor.submit(get_item_data, item)
             tasks.append(task)
 
-    if error_items_count > 0:
+    if any(i["stock"] == "error" for i in sample):
         logger.info("\nStart reparse error")
         error_items_count = 0
-        with ThreadPoolExecutor(max_workers=7) as executor:
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
             reparse_tasks = []
             for item in sample:
                 if item["stock"] == "error":
@@ -287,7 +323,7 @@ def main():
     time.sleep(5)
     asyncio.run(tg_send_files([stock_file, del_file], subject="Гвардия"))
     archive_items_stock_to_zero(prefix="mg")
-    print(f"\n{"----------" * 5}\n")
+    print(f"\n{'----------' * 5}\n")
 
 
 def super_main():

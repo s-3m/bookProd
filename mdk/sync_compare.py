@@ -82,7 +82,7 @@ def get_main_data(book):
     book_url = f"{BASE_URL}/book/{universal_article[:-2]}"
     try:
         # async with semaphore:
-        response = sync_fetch_request(book_url, headers, use_proxy=True)
+        response = sync_fetch_request(book_url, headers, use_proxy=False)
         if response == "404":
             book["stock"] = "0"
             book["price"] = None

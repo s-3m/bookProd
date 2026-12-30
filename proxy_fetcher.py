@@ -54,7 +54,7 @@ READ_TIMEOUT = 6  # таймаут ответа, с (запрос, пойман�
 # пока канал не оживёт (смена IP завершилась); тогда слот сразу открывается для всех.
 PROBE_URL = "https://www.moscowbooks.ru/robots.txt"  # годится любой ответ сайта, даже 404
 PROBE_INTERVAL = 1.0  # пауза между неудачными пробами при обрыве сети, с
-RECOVER_MAX = 90  # сколько максимум ждать возвращения прокси при обрыве, с
+RECOVER_MAX = 25  # сколько максимум ждать возвращения прокси при обрыве, с
 # Умное ожидание смены IP при /userconfirm (капча)
 BLOCK_PROBE_INTERVAL = 7.0  # пауза между пробами смены IP при /userconfirm, с
 BLOCK_RECOVER_MAX = 150  # сколько максимум ждать смены IP при /userconfirm, с
@@ -294,6 +294,7 @@ class ProxyFetcher:
             slot.avail_at = time.time() + RECOVER_MAX  # пока идёт проверка, слот закрыт
         started = time.time()
         outage = False
+        dead=False
         timeout = (3, 5) if (not _USE_CFFI or CFFI_SPLIT_TIMEOUT) else 5
         try:
             while time.time() - started < RECOVER_MAX:
@@ -312,13 +313,17 @@ class ProxyFetcher:
                     if probe is not None:
                         probe.close()
             else:
+                dead = True
                 logger.error(
                     f"Прокси {_mask(slot.proxy)} не ответил за {RECOVER_MAX} c"
                 )
         finally:
             with self._cond:
                 slot.recovering = False
-                slot.avail_at = prev_avail if prev_avail > time.time() else 0.0
+                if dead:
+                    slot.avail_at = time.time() + 300
+                else:
+                    slot.avail_at = prev_avail if prev_avail > time.time() else 0.0
                 if outage:
                     slot.epoch += 1
                     slot.net_errors = 0
